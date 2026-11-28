@@ -1,18 +1,31 @@
 name: Build gig guide
 
-# Daily at 06:00 UTC, and on demand from the Actions tab.
+# On demand only -- Actions tab -> Build gig guide -> Run workflow.
+# No schedule: it runs when asked, not every morning.
 on:
-  schedule:
-    - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      days:
+        description: "How many days ahead to scrape"
+        required: false
+        default: "7"
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
 
     steps:
       - uses: actions/checkout@v4
@@ -26,41 +39,44 @@ jobs:
 
       - name: Scrape and build
         env:
-          GIG_DAYS: "7"          # light version: one week ahead
+          GIG_DAYS: ${{ inputs.days || '7' }}
         run: python run.py
 
-      # The whole point of this first run: do the sites answer a GitHub
-      # runner, or do they block datacentre IPs? Print enough to tell.
+      # Shotgun returns HTTP 429 to GitHub's IP ranges on the first request,
+      # so cloud builds carry RA + Songkick + Arroz only. Print the per-source
+      # counts so a drop is visible rather than guessed at.
       - name: Report what each source returned
         if: always()
         run: |
           python - <<'PY'
-          import sqlite3, os, collections
+          import sqlite3, os
           if not os.path.exists("events.db"):
-              print("NO DATABASE -- the scrape produced nothing at all"); raise SystemExit(1)
+              raise SystemExit("NO DATABASE -- the scrape produced nothing")
           c = sqlite3.connect("events.db")
-          rows = c.execute(
-              "select source, count(*) from events group by source order by 2 desc"
-              ).fetchall()
-          total = c.execute("select count(*) from events").fetchone()[0]
           print(f"{'source':<14}{'events':>8}")
           print("-" * 24)
-          for s, n in rows:
+          for s, n in c.execute("select source, count(*) from events "
+                                "group by source order by 2 desc"):
               print(f"{s:<14}{n:>8}")
+          total = c.execute("select count(*) from events").fetchone()[0]
           print("-" * 24)
           print(f"{'TOTAL':<14}{total:>8}")
-          size = os.path.getsize("events.html") if os.path.exists("events.html") else 0
-          print(f"\nevents.html: {size:,} bytes")
           if total == 0:
               raise SystemExit("every source returned nothing -- likely blocked")
           PY
 
-      - name: Upload the built page
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Assemble the site
+        run: |
+          mkdir -p _site
+          cp events.html _site/index.html
+          ls -lh _site
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
         with:
-          name: gig-guide
-          path: |
-            events.html
-            events.db
-          retention-days: 7
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+      - name: Where it went
+        run: echo "Published to ${{ steps.deploy.outputs.page_url }}"
